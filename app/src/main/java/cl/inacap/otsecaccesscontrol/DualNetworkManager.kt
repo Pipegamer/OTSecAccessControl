@@ -1,26 +1,83 @@
 package cl.inacap.otsecaccesscontrol
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
+import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.io.OutputStreamWriter
 import java.io.PrintWriter
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
 
 class DualNetworkManager(
+    private val context: Context,
     private val onStateReceived: (state: String, angle: Int, logTag: String, logMsg: String) -> Unit,
     private val onConnectionStatusChanged: (connected: Boolean, statusText: String) -> Unit
 ) {
     private val port = 8899
-    // UUID estándar universal para Bluetooth SPP (HC-05)
     private val sppUuid: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+    private val txMutex = Mutex()
+
+    companion object {
+        // Paso 1: true para capturar las MAC reales en el Monitor Serie.
+        // Paso 2: pegar las MAC reales abajo y cambiar a false antes de evaluar.
+        var discoveryMode = true
+
+        val AUTHORIZED_PHONE_MACS = mutableSetOf(
+            "AA:BB:CC:DD:EE:01", // MAC BT real del teléfono Usuario
+            "11:22:33:44:55:01"  // MAC Wi-Fi real del teléfono Admin
+        )
+
+        private val MAC_REGEX = Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
+
+        fun isAuthorizedPhoneMac(mac: String): Boolean {
+            if (discoveryMode) return true
+            return AUTHORIZED_PHONE_MACS.any { it.equals(mac.trim(), ignoreCase = true) }
+        }
+
+        fun computeChecksum(payload: String): String {
+            var xor = 0
+            for (b in payload.toByteArray(Charsets.UTF_8)) {
+                xor = xor xor (b.toInt() and 0xFF)
+            }
+            return String.format("%02X", xor)
+        }
+
+        fun signCommand(payload: String): String = "$payload|${computeChecksum(payload)}"
+
+        fun encryptFrame(payload: String): String {
+            val signed = signCommand(payload)
+            val encrypted = SecurityUtils.encryptInTransit(signed)
+            Log.d("OTSEC_LOGCAT", "TX AES-256 -> $encrypted")
+            return encrypted
+        }
+
+        fun verifyChecksum(rawFrame: String): String? {
+            val lastSep = rawFrame.lastIndexOf('|')
+            if (lastSep <= 0 || lastSep >= rawFrame.length - 1) return null
+            val payload = rawFrame.substring(0, lastSep)
+            val receivedCs = rawFrame.substring(lastSep + 1).trim()
+            val expectedCs = computeChecksum(payload)
+            return if (receivedCs.equals(expectedCs, ignoreCase = true)) payload else null
+        }
+
+        fun maskMacs(text: String): String {
+            return MAC_REGEX.replace(text) { m ->
+                val p = m.value.split(":")
+                "${p[0]}:${p[1]}:**:**:${p[4]}:${p[5]}"
+            }
+        }
+    }
 
     private var serverSocket: ServerSocket? = null
     private var clientSocket: Socket? = null
@@ -28,44 +85,95 @@ class DualNetworkManager(
     private var btOutputStream: OutputStream? = null
     private var writer: PrintWriter? = null
     private var job: Job? = null
-    private var isRunning = false
+    @Volatile private var isRunning = false
+    private var activeTransport = "NONE" // "BT", "WIFI", "SERVER"
 
-    // 1. Conexión Bluetooth SPP RFCOMM con reconexión automática Fail-Safe de 2 segundos
     @SuppressLint("MissingPermission")
-    fun connectBluetoothHc05(macAddress: String, lastUser: String, scope: CoroutineScope) {
+    fun connectBluetoothEsp32(fallbackMac: String, lastUser: String, scope: CoroutineScope) {
         stop()
         isRunning = true
+        activeTransport = "BT"
         job = scope.launch(Dispatchers.IO) {
-            val adapter = BluetoothAdapter.getDefaultAdapter()
+            var backoffMs = 2000L
+            val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = btManager?.adapter
+
             while (isRunning) {
                 try {
-                    Log.i("OTSEC_LOGCAT", "Iniciando emparejamiento Bluetooth RFCOMM ($macAddress) para usuario: $lastUser")
-                    if (adapter != null && adapter.isEnabled) {
-                        val device = adapter.getRemoteDevice(macAddress)
-                        bluetoothSocket = device.createRfcommSocketToServiceRecord(sppUuid)
-                        bluetoothSocket?.connect()
-                        btOutputStream = bluetoothSocket?.outputStream
+                    if (adapter == null || !adapter.isEnabled) {
+                        throw IllegalStateException("Bluetooth apagado o no disponible")
                     }
+                    val pairedDevice = adapter.bondedDevices?.firstOrNull { dev ->
+                        val name = dev.name?.uppercase() ?: ""
+                        name.contains("OTSEC") || name.contains("ESP32") || name.contains("HC-05")
+                    }
+                    val device = pairedDevice ?: adapter.getRemoteDevice(fallbackMac)
+                    adapter.cancelDiscovery()
+
+                    val socket = device.createRfcommSocketToServiceRecord(sppUuid)
+                    socket.connect()
+                    bluetoothSocket = socket
+                    btOutputStream = socket.outputStream
+                    backoffMs = 2000L
+
                     withContext(Dispatchers.Main) {
-                        onConnectionStatusChanged(true, "Conectado HC-05 ($lastUser)")
+                        onConnectionStatusChanged(true, "BT AES-256 (${device.name ?: "ESP32"})")
                     }
-                    Log.i("OTSEC_LOGCAT", "Bluetooth HC-05 conectado sin errores (<2 segundos)")
-                    break
+                    listenIncomingBluetooth(socket)
                 } catch (e: Exception) {
-                    Log.w("OTSEC_LOGCAT", "Fail-Safe Bluetooth: Reintentando reconexión automática en 2 segundos para $lastUser...")
+                    Log.w("OTSEC_LOGCAT", "Fail-Safe BT (${e.message}): reintento en ${backoffMs}ms ($lastUser)")
                     withContext(Dispatchers.Main) {
-                        onConnectionStatusChanged(false, "Reconectando BT (2s)...")
+                        onConnectionStatusChanged(false, "Reconectando BT (${backoffMs / 1000}s)...")
                     }
-                    delay(2000) // Tiempo de reconectividad estricto de 2 segundos (Fail-Safe OT)
+                    closeSocketsOnly()
+                    delay(backoffMs)
+                    backoffMs = (backoffMs + 2000L).coerceAtMost(6000L)
                 }
             }
         }
     }
 
-    // 2. Modo Servidor (Estación Maestra de Control - Dispositivo A)
+    fun connectWifiEsp32(hostIp: String, lastUser: String, scope: CoroutineScope) {
+        stop()
+        isRunning = true
+        activeTransport = "WIFI"
+        job = scope.launch(Dispatchers.IO) {
+            var backoffMs = 2000L
+            while (isRunning) {
+                try {
+                    withContext(Dispatchers.Main) {
+                        onConnectionStatusChanged(false, "Conectando Wi-Fi a $hostIp...")
+                    }
+                    val socket = Socket()
+                    socket.connect(InetSocketAddress(hostIp, port), 3000)
+                    clientSocket = socket
+                    writer = PrintWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8), true)
+                    backoffMs = 2000L
+
+                    withContext(Dispatchers.Main) {
+                        onConnectionStatusChanged(true, "Wi-Fi AES-256 ($hostIp)")
+                    }
+                    txMutex.withLock {
+                        writer?.println(encryptFrame("STATUS"))
+                    }
+                    listenIncomingTcp(socket)
+                } catch (e: Exception) {
+                    Log.w("OTSEC_LOGCAT", "Fail-Safe Wi-Fi (${e.message}): reintento en ${backoffMs}ms ($lastUser)")
+                    withContext(Dispatchers.Main) {
+                        onConnectionStatusChanged(false, "Sin Wi-Fi ESP32 (${backoffMs / 1000}s)...")
+                    }
+                    closeSocketsOnly()
+                    delay(backoffMs)
+                    backoffMs = (backoffMs + 2000L).coerceAtMost(6000L)
+                }
+            }
+        }
+    }
+
     fun startMasterServer(lastUser: String, scope: CoroutineScope) {
         stop()
         isRunning = true
+        activeTransport = "SERVER"
         job = scope.launch(Dispatchers.IO) {
             while (isRunning) {
                 try {
@@ -73,103 +181,180 @@ class DualNetworkManager(
                     withContext(Dispatchers.Main) {
                         onConnectionStatusChanged(true, "Servidor OT Activo ($lastUser)")
                     }
-                    Log.i("OTSEC_LOGCAT", "Servidor Maestro escuchando en puerto $port (Usuario: $lastUser)")
                     val socket = serverSocket!!.accept()
                     clientSocket = socket
-                    writer = PrintWriter(socket.getOutputStream(), true)
+                    writer = PrintWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8), true)
                     withContext(Dispatchers.Main) {
-                        onConnectionStatusChanged(true, "Conectado (Dual Android)")
+                        onConnectionStatusChanged(true, "Conectado AES-256 (Dual Android)")
                     }
-                    listenIncoming(socket)
+                    listenIncomingTcp(socket)
                 } catch (e: Exception) {
-                    Log.w("OTSEC_LOGCAT", "Enlace interrumpido. Reconexión Fail-Safe en 2s para $lastUser: ${e.message}")
                     withContext(Dispatchers.Main) {
-                        onConnectionStatusChanged(false, "Reconectando (2s)...")
+                        onConnectionStatusChanged(false, "Reconectando Servidor...")
                     }
-                    delay(2000) // Reconexión automática Fail-Safe cada 2 segundos
+                    closeSocketsOnly()
+                    delay(2000)
                 }
             }
         }
     }
 
-    // 3. Modo Cliente (Estación Auditora Espejo - Dispositivo B)
-    fun connectToMaster(hostIp: String, lastUser: String, scope: CoroutineScope) {
-        stop()
-        isRunning = true
-        job = scope.launch(Dispatchers.IO) {
-            while (isRunning) {
-                try {
-                    withContext(Dispatchers.Main) {
-                        onConnectionStatusChanged(false, "Conectando a $hostIp...")
-                    }
-                    val socket = Socket(hostIp, port)
-                    clientSocket = socket
-                    writer = PrintWriter(socket.getOutputStream(), true)
-                    withContext(Dispatchers.Main) {
-                        onConnectionStatusChanged(true, "Conectado a Maestro")
-                    }
-                    Log.i("OTSEC_LOGCAT", "Conectado exitosamente a Estación Maestra $hostIp (Usuario: $lastUser)")
-                    listenIncoming(socket)
-                } catch (e: Exception) {
-                    Log.w("OTSEC_LOGCAT", "Fallo de enlace con Maestro. Reintentando en 2s para $lastUser")
-                    withContext(Dispatchers.Main) {
-                        onConnectionStatusChanged(false, "Sin enlace - Reintento 2s")
-                    }
-                    delay(2000) // Reconexión automática Fail-Safe cada 2 segundos
-                }
-            }
+    private suspend fun listenIncomingBluetooth(socket: BluetoothSocket) {
+        val reader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.UTF_8))
+        while (isRunning && socket.isConnected) {
+            val line = reader.readLine() ?: break
+            parseAndDispatchFrame(line)
         }
+        throw Exception("Socket Bluetooth cerrado")
     }
 
-    private suspend fun listenIncoming(socket: Socket) {
-        val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+    private suspend fun listenIncomingTcp(socket: Socket) {
+        val reader = BufferedReader(InputStreamReader(socket.inputStream, Charsets.UTF_8))
         while (isRunning && !socket.isClosed) {
-            val encryptedLine = reader.readLine() ?: break
+            val line = reader.readLine() ?: break
+            parseAndDispatchFrame(line)
+        }
+        throw Exception("Socket TCP cerrado")
+    }
+
+    private suspend fun parseAndDispatchFrame(rawLine: String) {
+        val line = rawLine.trim()
+        if (line.isEmpty()) return
+
+        Log.d("OTSEC_LOGCAT", "RX AES-256 <- $line")
+
+        val decrypted = try {
+            SecurityUtils.decryptInTransit(line)
+        } catch (e: Exception) {
+            Log.e("OTSEC_LOGCAT", "Trama rechazada: fallo descifrado AES-256 (${e.message})")
+            withContext(Dispatchers.Main) {
+                onStateReceived("DENIED", 0, "[INT]", "Trama descartada (cifrado AES-256 inválido)")
+            }
+            return
+        }
+
+        // 1. Modo respaldo Android-Android (JSON dentro de AES-256)
+        if (decrypted.startsWith("{")) {
             try {
-                // Descifrar datos en tránsito (AES-256)
-                val decryptedJson = SecurityUtils.decryptInTransit(encryptedLine)
-                val json = JSONObject(decryptedJson)
-                val state = json.getString("state")
-                val angle = json.getInt("angle")
-                val tag = json.getString("tag")
-                val msg = json.getString("msg")
+                val json = JSONObject(decrypted)
                 withContext(Dispatchers.Main) {
-                    onStateReceived(state, angle, tag, msg)
+                    onStateReceived(
+                        json.getString("state"),
+                        json.getInt("angle"),
+                        json.getString("tag"),
+                        json.getString("msg")
+                    )
                 }
-            } catch (e: Exception) {
-                Log.e("OTSEC_LOGCAT", "Trama malformada o sin cifrado válido descartada (ISO 27400)")
+                return
+            } catch (_: Exception) {
+                // Continúa a validación de error abajo
             }
         }
-        throw Exception("Socket cerrado remotamente")
+
+        // 2. Protocolo ESP32 cifrado + verificado por Checksum XOR
+        val verifiedPayload = verifyChecksum(decrypted)
+        if (verifiedPayload == null) {
+            Log.e("OTSEC_LOGCAT", "Trama rechazada: Checksum XOR inválido tras descifrar")
+            withContext(Dispatchers.Main) {
+                onStateReceived("DENIED", 0, "[INT]", "Trama descartada por fallo de integridad (Checksum)")
+            }
+            return
+        }
+
+        val parts = verifiedPayload.split("|")
+        if (parts.size >= 4) {
+            val state = parts[0]
+            val angle = parts[1].toIntOrNull() ?: 0
+            val tag = parts[2]
+            val msg = parts[3]
+
+            val detectedMac = MAC_REGEX.find(msg)?.value
+            if (detectedMac != null && !isAuthorizedPhoneMac(detectedMac)) {
+                Log.e("OTSEC_LOGCAT", "BLOQUEO MAC: $detectedMac fuera de whitelist")
+                withContext(Dispatchers.Main) {
+                    onStateReceived("DENIED", 0, "[SEC]", "MAC teléfono NO autorizada: $detectedMac")
+                }
+                return
+            }
+
+            withContext(Dispatchers.Main) {
+                onStateReceived(state, angle, tag, msg)
+            }
+        }
     }
 
-    // Envía los datos cifrados en tránsito (AES-256)
-    fun sendPacket(state: String, angle: Int, tag: String, msg: String, scope: CoroutineScope) {
-        scope.launch(Dispatchers.IO) {
+    suspend fun sendUserOpenRequest(username: String): Boolean = withContext(Dispatchers.IO) {
+        txMutex.withLock {
             try {
-                val json = JSONObject().apply {
-                    put("state", state)
-                    put("angle", angle)
-                    put("tag", tag)
-                    put("msg", msg)
-                }
-                val encryptedPayload = SecurityUtils.encryptInTransit(json.toString())
-                writer?.println(encryptedPayload)
-                btOutputStream?.write((encryptedPayload + "\n").toByteArray())
-                Log.d("OTSEC_LOGCAT", "Datos en tránsito cifrados (AES-256) transmitidos: $encryptedPayload")
+                val out = btOutputStream ?: return@withContext false
+                val frame = "${encryptFrame("REQ_OPEN|$username")}\n"
+                out.write(frame.toByteArray(Charsets.UTF_8))
+                out.flush()
+                true
             } catch (e: Exception) {
-                Log.e("OTSEC_LOGCAT", "Error enviando trama (guardada en caché SQLite con synced=false)")
+                Log.e("OTSEC_LOGCAT", "Error BT TX: ${e.message}")
+                false
             }
         }
     }
 
-    fun stop() {
-        isRunning = false
-        job?.cancel()
+    suspend fun sendAdminDecision(decision: String): Boolean = withContext(Dispatchers.IO) {
+        txMutex.withLock {
+            try {
+                val w = writer ?: return@withContext false
+                if (clientSocket?.isClosed == true) return@withContext false
+                w.println(encryptFrame(decision.trim().uppercase()))
+                !w.checkError()
+            } catch (e: Exception) {
+                Log.e("OTSEC_LOGCAT", "Error Wi-Fi TX: ${e.message}")
+                false
+            }
+        }
+    }
+
+    suspend fun sendSyncLog(timestamp: String, tag: String, msg: String): Boolean = withContext(Dispatchers.IO) {
+        txMutex.withLock {
+            try {
+                val cleanMsg = msg.replace("|", "/").take(130)
+                val frame = encryptFrame("SYNC_LOG|$timestamp $tag $cleanMsg")
+                when (activeTransport) {
+                    "BT" -> {
+                        val out = btOutputStream ?: return@withContext false
+                        out.write("$frame\n".toByteArray(Charsets.UTF_8))
+                        out.flush()
+                        true
+                    }
+                    "WIFI", "SERVER" -> {
+                        val w = writer ?: return@withContext false
+                        if (clientSocket?.isClosed == true) return@withContext false
+                        w.println(frame)
+                        !w.checkError()
+                    }
+                    else -> false
+                }
+            } catch (e: Exception) {
+                Log.e("OTSEC_LOGCAT", "Error sincronizando log externo: ${e.message}")
+                false
+            }
+        }
+    }
+
+    private fun closeSocketsOnly() {
         try { writer?.close() } catch (_: Exception) {}
         try { btOutputStream?.close() } catch (_: Exception) {}
         try { bluetoothSocket?.close() } catch (_: Exception) {}
         try { clientSocket?.close() } catch (_: Exception) {}
         try { serverSocket?.close() } catch (_: Exception) {}
+        writer = null
+        btOutputStream = null
+        bluetoothSocket = null
+        clientSocket = null
+        serverSocket = null
+    }
+
+    fun stop() {
+        isRunning = false
+        job?.cancel()
+        closeSocketsOnly()
     }
 }

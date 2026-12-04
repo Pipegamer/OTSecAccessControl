@@ -516,7 +516,7 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:fontFamily="monospace"
-                        android:text="RFID-RC522 · ISO 27400"
+                        android:text="AES-256 · ISO 27400"
                         android:textColor="#64748B"
                         android:textSize="10sp" />
 

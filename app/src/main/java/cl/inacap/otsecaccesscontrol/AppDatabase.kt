@@ -18,12 +18,13 @@ data class UserEntity(
 data class AccessLogEntity(
     val id: Int = 0,
     val timestamp: String,
-    val tag: String,      // "[SYS]", "[ESTADO]", "[RFID]", "[ALERTA]", "[SEC]"
+    val tag: String,
     val message: String,
-    val synced: Boolean = false // Booleano de caché offline (false = pendiente por Modo Avión / sin red)
+    val synced: Boolean = false
 )
 
-class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, "otsec_access.db", null, 1) {
+// Versión 2: recrea tablas con bcrypt + logs cifrados en AES-256-CBC
+class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, "otsec_access.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
@@ -48,7 +49,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, "otsec_acc
             )
         """.trimIndent())
 
-        // Usuarios iniciales con contraseñas seguras hasheadas en reposo (SHA-256 + Salt)
+        // Usuarios iniciales hasheados en reposo con bcrypt + Salt
         insertInitialUser(db, "admin", "Admin2026", "ADMIN")
         insertInitialUser(db, "operador.campo", "Operador2026", "OPERADOR")
         insertInitialUser(db, "auditor.ot", "Auditor2026", "AUDITOR")
@@ -102,7 +103,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, "otsec_acc
     }
 
     fun createUser(username: String, plainPassword: String, role: String): Boolean {
-        if (getUserByUsername(username) != null) return false
+        if (username.isBlank() || getUserByUsername(username) != null) return false
         val salt = SecurityUtils.generateSalt()
         val hash = SecurityUtils.hashPassword(plainPassword, salt)
         val values = ContentValues().apply {
@@ -116,17 +117,26 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, "otsec_acc
         return writableDatabase.insert("users", null, values) != -1L
     }
 
+    // Guarda el mensaje cifrado con AES-256-CBC en SQLite (evidencia visible en Database Inspector)
     fun insertLog(timestamp: String, tag: String, message: String, synced: Boolean = true): Long {
+        val encryptedMsg = SecurityUtils.encryptAtRest(message)
         val values = ContentValues().apply {
             put("timestamp", timestamp)
             put("tag", tag)
-            put("message", message)
+            put("message", encryptedMsg)
             put("synced", if (synced) 1 else 0)
         }
         return writableDatabase.insert("access_logs", null, values)
     }
 
-    // Obtiene todos los eventos que ocurrieron sin conexión (synced = 0 / false)
+    private fun safeDecryptLog(storedMessage: String): String {
+        return try {
+            SecurityUtils.decryptAtRest(storedMessage)
+        } catch (_: Exception) {
+            storedMessage
+        }
+    }
+
     fun getUnsyncedLogs(): List<AccessLogEntity> {
         val list = mutableListOf<AccessLogEntity>()
         val cursor = readableDatabase.rawQuery("SELECT * FROM access_logs WHERE synced = 0 ORDER BY id ASC", null)
@@ -136,7 +146,7 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, "otsec_acc
                     id = cursor.getInt(cursor.getColumnIndexOrThrow("id")),
                     timestamp = cursor.getString(cursor.getColumnIndexOrThrow("timestamp")),
                     tag = cursor.getString(cursor.getColumnIndexOrThrow("tag")),
-                    message = cursor.getString(cursor.getColumnIndexOrThrow("message")),
+                    message = safeDecryptLog(cursor.getString(cursor.getColumnIndexOrThrow("message"))),
                     synced = false
                 )
             )
@@ -145,34 +155,39 @@ class AppDatabaseHelper(context: Context) : SQLiteOpenHelper(context, "otsec_acc
         return list
     }
 
-    // Actualiza el booleano a true (1) cuando se entrega la notificación tras reconectar
-    fun markAllLogsAsSynced() {
-        val values = ContentValues().apply {
-            put("synced", 1)
-        }
-        writableDatabase.update("access_logs", values, "synced = 0", null)
+    fun markLogsAsSynced(ids: List<Int>) {
+        if (ids.isEmpty()) return
+        val placeholders = ids.joinToString(",") { "?" }
+        val values = ContentValues().apply { put("synced", 1) }
+        writableDatabase.update(
+            "access_logs",
+            values,
+            "id IN ($placeholders)",
+            ids.map { it.toString() }.toTypedArray()
+        )
     }
 
+    // Descifra en memoria antes de filtrar (necesario porque en SQLite el campo está cifrado en AES-256)
     fun getLogs(filter: String = ""): List<AccessLogEntity> {
         val list = mutableListOf<AccessLogEntity>()
-        val cursor = if (filter.isBlank()) {
-            readableDatabase.rawQuery("SELECT * FROM access_logs ORDER BY id ASC", null)
-        } else {
-            readableDatabase.rawQuery(
-                "SELECT * FROM access_logs WHERE message LIKE ? OR tag LIKE ? ORDER BY id ASC",
-                arrayOf("%$filter%", "%$filter%")
-            )
-        }
+        val cursor = readableDatabase.rawQuery("SELECT * FROM access_logs ORDER BY id ASC", null)
         while (cursor.moveToNext()) {
-            list.add(
-                AccessLogEntity(
-                    id = cursor.getInt(cursor.getColumnIndexOrThrow("id")),
-                    timestamp = cursor.getString(cursor.getColumnIndexOrThrow("timestamp")),
-                    tag = cursor.getString(cursor.getColumnIndexOrThrow("tag")),
-                    message = cursor.getString(cursor.getColumnIndexOrThrow("message")),
-                    synced = cursor.getInt(cursor.getColumnIndexOrThrow("synced")) == 1
+            val tag = cursor.getString(cursor.getColumnIndexOrThrow("tag"))
+            val plainMsg = safeDecryptLog(cursor.getString(cursor.getColumnIndexOrThrow("message")))
+            if (filter.isBlank() ||
+                plainMsg.contains(filter, ignoreCase = true) ||
+                tag.contains(filter, ignoreCase = true)
+            ) {
+                list.add(
+                    AccessLogEntity(
+                        id = cursor.getInt(cursor.getColumnIndexOrThrow("id")),
+                        timestamp = cursor.getString(cursor.getColumnIndexOrThrow("timestamp")),
+                        tag = tag,
+                        message = plainMsg,
+                        synced = cursor.getInt(cursor.getColumnIndexOrThrow("synced")) == 1
+                    )
                 )
-            )
+            }
         }
         cursor.close()
         return list

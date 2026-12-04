@@ -5,12 +5,13 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.os.Bundle
+import android.text.InputType
 import android.util.Log
 import android.view.View
+import android.widget.EditText
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AppCompatDelegate
 import cl.inacap.otsecaccesscontrol.databinding.ActivityLoginBinding
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -24,10 +25,7 @@ class LoginActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val prefs = getSharedPreferences("otsec_prefs", Context.MODE_PRIVATE)
-        isDarkMode = prefs.getBoolean("DARK_MODE", false) // Modo Claro por defecto
-        AppCompatDelegate.setDefaultNightMode(
-            if (isDarkMode) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
-        )
+        isDarkMode = prefs.getBoolean("DARK_MODE", false)
 
         super.onCreate(savedInstanceState)
         binding = ActivityLoginBinding.inflate(layoutInflater)
@@ -36,13 +34,9 @@ class LoginActivity : AppCompatActivity() {
         db = AppDatabaseHelper(this)
         applyVisualTheme()
 
-        // Botón para alternar entre Modo Claro y Modo Oscuro
         binding.btnToggleThemeLogin.setOnClickListener {
             isDarkMode = !isDarkMode
             prefs.edit().putBoolean("DARK_MODE", isDarkMode).apply()
-            AppCompatDelegate.setDefaultNightMode(
-                if (isDarkMode) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
-            )
             applyVisualTheme()
         }
 
@@ -64,12 +58,17 @@ class LoginActivity : AppCompatActivity() {
             binding.tvLoginError.visibility = View.GONE
         }
 
-        binding.btnLogin.setOnClickListener {
-            validateLogin()
-        }
+        binding.btnLogin.setOnClickListener { validateLogin() }
+        binding.tvResetLock.setOnClickListener { showUnlockDialog() }
+    }
 
-        binding.tvResetLock.setOnClickListener {
-            showUnlockDialog()
+    override fun onResume() {
+        super.onResume()
+        val savedDark = getSharedPreferences("otsec_prefs", Context.MODE_PRIVATE)
+            .getBoolean("DARK_MODE", false)
+        if (savedDark != isDarkMode) {
+            isDarkMode = savedDark
+            applyVisualTheme()
         }
     }
 
@@ -118,9 +117,9 @@ class LoginActivity : AppCompatActivity() {
             return
         }
 
-        // 1. Estado en Tránsito: Cifrar credencial con AES-256 al momento de enviar el formulario
+        // 1. Validación de capa en tránsito (AES-256-CBC con IV aleatorio)
         val encryptedTransitPass = SecurityUtils.encryptInTransit(rawPassword)
-        Log.d("OTSEC_LOGCAT", "Login en tránsito cifrado (AES-256): $encryptedTransitPass")
+        Log.d("OTSEC_LOGCAT", "Login en tránsito cifrado (AES-256-CBC): $encryptedTransitPass")
         val passwordAfterTransit = SecurityUtils.decryptInTransit(encryptedTransitPass)
 
         // 2. Verificar existencia del usuario en SQLite
@@ -128,37 +127,34 @@ class LoginActivity : AppCompatActivity() {
         if (user == null) {
             Log.w("OTSEC_LOGCAT", "Intento de login con usuario inexistente: $username")
             db.insertLog(nowTime(), "[ALERTA]", "Login rechazado: Usuario '$username' no existe", synced = true)
-            showError("Error: El usuario '$username' no existe en el sistema. Verifique sus credenciales.")
+            showError("Error: El usuario '$username' no existe en el sistema.")
             return
         }
 
-        // 3. Verificar si la cuenta ya superó los 3 intentos permitidos
+        // 3. Verificar bloqueo por 3 intentos fallidos
         if (user.isLocked) {
             Log.e("OTSEC_LOGCAT", "Acceso denegado: Cuenta '$username' bloqueada por superar 3 intentos")
-            showError("INTENTOS SUPERADOS (3/3): Su cuenta está bloqueada por seguridad. Restablezca su contraseña con el Administrador OT.")
+            showError("INTENTOS SUPERADOS (3/3): Su cuenta está bloqueada por seguridad. Contáctese con el Administrador OT.")
             return
         }
 
-        // 4. Estado en Reposo: Comparar Hash SHA-256 + Salt almacenado en SQLite
-        val calculatedHash = SecurityUtils.hashPassword(passwordAfterTransit, user.salt)
-        if (calculatedHash != user.passwordHash) {
+        // 4. Verificación en reposo con bcrypt + Salt
+        if (!SecurityUtils.verifyPassword(passwordAfterTransit, user.passwordHash)) {
             val newAttempts = user.failedAttempts + 1
             val lockNow = newAttempts >= 3
             db.updateUserAttempts(username, newAttempts, lockNow)
 
             val weakPinWarning = if (!SecurityUtils.isStrongPassword(rawPassword)) {
-                " (Política ISO 27400: No se permiten PINs débiles como '$rawPassword')."
+                " (Política ISO 27400: No se permiten PINs débiles)."
             } else ""
 
             if (lockNow) {
                 db.insertLog(nowTime(), "[ALERTA]", "Cuenta '$username' BLOQUEADA tras 3 intentos fallidos", synced = true)
-                Log.e("OTSEC_LOGCAT", "Cuenta '$username' bloqueada tras 3 intentos fallidos")
-                showError("¡INTENTOS SUPERADOS (3/3)! Cuenta bloqueada.$weakPinWarning Contáctese con el Administrador OT para reactivar su contraseña.")
+                showError("¡INTENTOS SUPERADOS (3/3)! Cuenta bloqueada.$weakPinWarning Contáctese con el Administrador OT.")
             } else {
                 val restantes = 3 - newAttempts
                 db.insertLog(nowTime(), "[SEC]", "Clave errónea para '$username' (Intento $newAttempts/3)", synced = true)
-                Log.w("OTSEC_LOGCAT", "Contraseña incorrecta para '$username' (Intento $newAttempts de 3)")
-                showError("Contraseña incorrecta.$weakPinWarning Intentos permitidos restantes: $restantes de 3.")
+                showError("Contraseña incorrecta.$weakPinWarning Intentos restantes: $restantes de 3.")
             }
             return
         }
@@ -175,14 +171,13 @@ class LoginActivity : AppCompatActivity() {
             return
         }
 
-        // Login válido: Reiniciar intentos y guardar el último usuario conectado
         db.updateUserAttempts(username, 0, false)
         getSharedPreferences("otsec_prefs", Context.MODE_PRIVATE)
             .edit()
             .putString("LAST_CONNECTED_USER", user.username)
             .apply()
 
-        db.insertLog(nowTime(), "[SYS]", "Login exitoso SHA-256+Salt: ${user.username} (${user.role})", synced = true)
+        db.insertLog(nowTime(), "[SYS]", "Login exitoso bcrypt+Salt: ${user.username} (${user.role})", synced = true)
         Log.i("OTSEC_LOGCAT", "Login exitoso -> Usuario: ${user.username} | Rol: ${user.role}")
 
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -192,12 +187,17 @@ class LoginActivity : AppCompatActivity() {
         startActivity(intent)
     }
 
-    // Reemplaza la función showUnlockDialog() en LoginActivity.kt por esta versión que exige clave de Admin:
     private fun showUnlockDialog() {
         val targetUser = binding.etUsername.text.toString().trim().ifEmpty { "operador.campo" }
-        val inputAdminPass = android.widget.EditText(this).apply {
-            hint = "Contraseña de Administrador (Admin2026)"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        val existingTarget = db.getUserByUsername(targetUser)
+        if (existingTarget == null) {
+            Toast.makeText(this, "El usuario '$targetUser' no existe en el sistema.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val inputAdminPass = EditText(this).apply {
+            hint = "Contraseña de Administrador OT"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
 
         AlertDialog.Builder(this)
@@ -207,14 +207,12 @@ class LoginActivity : AppCompatActivity() {
             .setPositiveButton("Autorizar y Reactivar") { _, _ ->
                 val adminUser = db.getUserByUsername("admin")
                 val typedPass = inputAdminPass.text.toString()
-                if (adminUser != null && SecurityUtils.hashPassword(typedPass, adminUser.salt) == adminUser.passwordHash) {
+                if (adminUser != null && SecurityUtils.verifyPassword(typedPass, adminUser.passwordHash)) {
                     db.updateUserAttempts(targetUser, 0, false)
                     db.insertLog(nowTime(), "[SEC]", "Administrador reactivó cuenta '$targetUser'", synced = true)
-                    Log.i("OTSEC_LOGCAT", "Administrador autorizó reactivación de la cuenta '$targetUser'")
                     binding.tvLoginError.visibility = View.GONE
                     Toast.makeText(this, "Cuenta '$targetUser' reactivada exitosamente", Toast.LENGTH_SHORT).show()
                 } else {
-                    Log.e("OTSEC_LOGCAT", "Fallo de autorización Admin al intentar desbloquear '$targetUser'")
                     Toast.makeText(this, "Credencial de Administrador incorrecta. Desbloqueo denegado.", Toast.LENGTH_LONG).show()
                 }
             }
@@ -227,7 +225,5 @@ class LoginActivity : AppCompatActivity() {
         binding.tvLoginError.visibility = View.VISIBLE
     }
 
-    private fun nowTime(): String {
-        return SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-    }
+    private fun nowTime(): String = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 }
