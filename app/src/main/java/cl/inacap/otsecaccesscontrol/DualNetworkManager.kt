@@ -29,14 +29,21 @@ class DualNetworkManager(
     private val txMutex = Mutex()
 
     companion object {
-        // Paso 1: true para capturar las MAC reales en el Monitor Serie.
-        // Paso 2: pegar las MAC reales abajo y cambiar a false antes de evaluar.
-        var discoveryMode = true
+        // Cambiar a false cuando las MACs reales ya estén cargadas
+        const val discoveryMode = false
 
-        val AUTHORIZED_PHONE_MACS = mutableSetOf(
-            "AA:BB:CC:DD:EE:01", // MAC BT real del teléfono Usuario
-            "11:22:33:44:55:01"  // MAC Wi-Fi real del teléfono Admin
+        val ALLOWED_MACS_REAL = setOf(
+            "B4:6E:10:2E:9D:D4", // Bluetooth Operador
+            "48:8A:E8:D9:7B:09", // Bluetooth Administrador
+            "48:8A:E8:D9:7B:0A"  // Wi-Fi Administrador
         )
+
+        fun isMacAllowed(mac: String): Boolean {
+            if (discoveryMode) return true
+            return ALLOWED_MACS_REAL.any { it.equals(mac.trim(), ignoreCase = true) }
+        }
+    }
+
 
         private val MAC_REGEX = Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
 
