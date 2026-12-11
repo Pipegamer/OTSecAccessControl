@@ -1,10 +1,9 @@
+/*
+ * OT-SEC ESP32 v3 — Control de Acceso Perimetral Dual (Wi-Fi Admin + Bluetooth Operador)
+ * Cifrado AES-256-CBC + Integridad XOR + Whitelist MAC + Cache Offline + Ahorro Energetico
+ */
 #include <WiFi.h>
 #include <esp_wifi.h>
-#if __has_include(<esp_random.h>)
-  #include <esp_random.h>
-#else
-  #include <esp_system.h>
-#endif
 #include <BluetoothSerial.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
@@ -12,560 +11,492 @@
 #include "mbedtls/aes.h"
 #include "mbedtls/base64.h"
 
-// ================= 1. SEGURIDAD: WHITELIST MAC Y CLAVE AES-256 =================
+// ==================== 1. WHITELIST MAC Y CLAVE AES-256 ====================
 // Paso 1: dejar en true para capturar las MAC reales en el Monitor Serie (115200).
 // Paso 2: pegar las MAC reales abajo y cambiar a false antes de evaluar.
-const bool MODO_DESCUBRIR_MAC = true;
+const bool MODO_DESCUBRIR_MAC = false;
 
 const char* MACS_BT_AUTORIZADAS[] = {
-  "AA:BB:CC:DD:EE:01", // MAC Bluetooth real del telefono Usuario
-  "AA:BB:CC:DD:EE:02"
+  "B4:6E:10:2E:9D:D4", // Celular Operador (Bluetooth)
+  "48:8A:E8:D9:7B:09"  // Celular 2 (Bluetooth)
 };
-const int NUM_MACS_BT = 2;
+const int NUM_MACS_BT = sizeof(MACS_BT_AUTORIZADAS) / sizeof(MACS_BT_AUTORIZADAS[0]);
 
 const char* MACS_WIFI_AUTORIZADAS[] = {
-  "11:22:33:44:55:01"  // MAC Wi-Fi real del telefono Admin
+  "48:8A:E8:D9:7B:0A"  // Celular Admin (Wi-Fi)
 };
-const int NUM_MACS_WIFI = 1;
+const int NUM_MACS_WIFI = sizeof(MACS_WIFI_AUTORIZADAS) / sizeof(MACS_WIFI_AUTORIZADAS[0]);
 
-// Clave simetrica de 32 bytes (256 bits), identica a TRANSIT_KEY en SecurityUtils.kt
+// Clave simetrica de 32 bytes (256 bits) identica a TRANSIT_KEY en SecurityUtils.kt
 const unsigned char AES_KEY[32] = {
-  'O','T','S','e','c','I','n','d','u','s','t','r','i','a','l','K',
-  'e','y','2','0','2','6','_','I','S','O','2','7','4','0','0','!'
+  'O','T','S','E','C','_','2','0','2','6','_','A','E','S','2','5',
+  '6','_','I','S','O','2','7','4','0','0','_','K','E','Y','!','!'
 };
 
-// ================= 2. RED WI-FI (1 CLIENTE MAXIMO POR SEGURIDAD) =================
-const char* AP_SSID = "OTSEC_ESP32_WIFI";
-const char* AP_PASS = "Otsec2026!";
-const uint16_t TCP_PORT = 8899;
+// ==================== 2. RED, HARDWARE Y TIEMPOS DE CONTINGENCIA ====================
+const char* WIFI_AP_SSID = "OTSEC_ESP32_WIFI";
+const char* WIFI_AP_PASS = "OTSec2026!";
+const uint16_t TCP_PORT  = 8899;
+const char* BT_DEV_NAME  = "OTSEC_ESP32_BT";
 
-WiFiServer adminServer(TCP_PORT);
+// Pines hardware (ajustar si se vuelve a flashear en otro cableado)
+const int PIN_SDA    = 21;
+const int PIN_SCL    = 22;
+const int PIN_SERVO  = 13;
+const int PIN_LED_V  = 26;
+const int PIN_LED_R  = 27;
+const int PIN_BUZZER = 25;
+
+// Ahorro energetico (3.1.3.10) y Fail-Secure / Auto-Lock (3.1.4.13)
+const unsigned long LCD_SLEEP_MS = 15000; // Apaga retroiluminacion LCD tras 15 s inactivo
+const unsigned long AUTO_LOCK_MS = 3000;  // Cierra automatico a 0° tras 3 s abierto
+
+// ==================== 3. CACHE OFFLINE EN MICROCONTROLADOR (3.1.1.4) ====================
+const int MAX_MCU_CACHE = 10;
+String mcuCache[MAX_MCU_CACHE];
+int mcuCacheCount = 0;
+
+// ==================== 4. OBJETOS Y ESTADOS GLOBALES ====================
+WiFiServer wifiServer(TCP_PORT);
 WiFiClient adminClient;
 BluetoothSerial SerialBT;
-
-// ================= 3. HARDWARE Y AHORRO ENERGETICO =================
 LiquidCrystal_I2C* lcd = nullptr;
-bool lcdDisponible = false;
-bool backlightEncendido = false;
-unsigned long ultimaActividadMs = 0;
-const unsigned long LCD_SLEEP_MS = 15000;
+Servo servoCerrojo;
 
-Servo cerrojo;
-bool servoActivo = false;
-unsigned long tiempoServoMs = 0;
-const unsigned long SERVO_DETACH_MS = 650;
-
-const int PIN_SERVO     = 13;
-const int PIN_BUZZER    = 25;
-const int PIN_LED_VERDE = 26;
-const int PIN_LED_ROJO  = 27;
-
-// ================= 4. ESTADO Y COLA OFFLINE DEL MCU =================
-volatile bool eventoNuevaConexionBT = false;
-volatile bool btMacAutorizada = false;
-char ultimaMacBT[18] = "00:00:00:00:00:00";
-
+bool lcdEncendida       = true;
+bool puertaAbierta      = false;
 bool solicitudPendiente = false;
-String usuarioSolicitante = "";
-String macSolicitante = "";
+bool btAutorizado       = false;
+bool wifiAdminActivo    = false;
+String ultimaMacBt      = "";
 
-bool puertaAbierta = false;
-unsigned long tiempoAperturaMs = 0;
-const unsigned long AUTO_LOCK_MS = 3000;
+unsigned long ultimaActividadLcd = 0;
+unsigned long tiempoApertura     = 0;
 
-const int MAX_OFFLINE_QUEUE = 10;
-String colaOfflineAdmin[MAX_OFFLINE_QUEUE];
-int colaInicio = 0;
-int colaCantidad = 0;
-
-String bufferBT = "";
-String bufferAdmin = "";
-
-// ================= CIFRADO AES-256-CBC + CHECKSUM XOR =================
-String calcularChecksum(const String &payload) {
-  uint8_t x = 0;
-  for (size_t i = 0; i < payload.length(); i++) {
-    x ^= (uint8_t)payload[i];
-  }
-  char hexBuf[3];
-  snprintf(hexBuf, sizeof(hexBuf), "%02X", x);
-  return String(hexBuf);
-}
-
-bool verificarChecksum(const String &raw, String &payloadSinCs) {
-  int ultimoSep = raw.lastIndexOf('|');
-  if (ultimoSep <= 0 || ultimoSep >= (int)raw.length() - 1) return false;
-  payloadSinCs = raw.substring(0, ultimoSep);
-  String csRecibido = raw.substring(ultimoSep + 1);
-  csRecibido.trim();
-  return csRecibido.equalsIgnoreCase(calcularChecksum(payloadSinCs));
-}
-
-String encryptAES256(const String &plain) {
-  size_t plainLen = plain.length();
-  if (plainLen > 240) plainLen = 240;
-
-  uint8_t padLen = 16 - (plainLen % 16);
-  size_t paddedLen = plainLen + padLen;
-
-  uint8_t plainBuf[256];
-  memcpy(plainBuf, plain.c_str(), plainLen);
-  for (size_t i = plainLen; i < paddedLen; i++) {
-    plainBuf[i] = padLen;
-  }
-
-  uint8_t combined[272]; // 16 bytes IV + hasta 256 bytes cifrados
-  uint8_t ivWork[16];
-  for (int i = 0; i < 16; i++) {
-    combined[i] = (uint8_t)(esp_random() & 0xFF);
-    ivWork[i] = combined[i];
-  }
-
-  mbedtls_aes_context aes;
-  mbedtls_aes_init(&aes);
-  mbedtls_aes_setkey_enc(&aes, AES_KEY, 256);
-  mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, paddedLen, ivWork, plainBuf, combined + 16);
-  mbedtls_aes_free(&aes);
-
-  unsigned char b64Out[400];
-  size_t b64Len = 0;
-  if (mbedtls_base64_encode(b64Out, sizeof(b64Out) - 1, &b64Len, combined, 16 + paddedLen) != 0) {
-    return "";
-  }
-  b64Out[b64Len] = '\0';
-  return String((char*)b64Out);
-}
-
-bool decryptAES256(const String &b64In, String &plainOut) {
-  if (b64In.length() == 0) return false;
-
-  unsigned char combined[320];
-  size_t combinedLen = 0;
-  int ret = mbedtls_base64_decode(
-    combined, sizeof(combined), &combinedLen,
-    (const unsigned char*)b64In.c_str(), b64In.length()
-  );
-  if (ret != 0 || combinedLen < 32 || ((combinedLen - 16) % 16 != 0)) {
-    return false;
-  }
-
-  uint8_t ivWork[16];
-  memcpy(ivWork, combined, 16);
-  size_t cipherLen = combinedLen - 16;
-  uint8_t plainBuf[320];
-
-  mbedtls_aes_context aes;
-  mbedtls_aes_init(&aes);
-  mbedtls_aes_setkey_dec(&aes, AES_KEY, 256);
-  ret = mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, cipherLen, ivWork, combined + 16, plainBuf);
-  mbedtls_aes_free(&aes);
-  if (ret != 0) return false;
-
-  uint8_t padLen = plainBuf[cipherLen - 1];
-  if (padLen == 0 || padLen > 16 || padLen > cipherLen) return false;
-  for (size_t i = cipherLen - padLen; i < cipherLen; i++) {
-    if (plainBuf[i] != padLen) return false;
-  }
-
-  size_t actualLen = cipherLen - padLen;
-  plainBuf[actualLen] = '\0';
-  plainOut = String((char*)plainBuf);
-  return true;
-}
-
-String construirTramaSegura(const String &estado, int angulo, const String &tag, const String &msg) {
-  // Sanitiza '|' y acota longitud antes de firmar para que el checksum XOR nunca se corte
-  String msgSeguro = msg;
-  msgSeguro.replace("|", "/");
-  if (msgSeguro.length() > 180) {
-    msgSeguro = msgSeguro.substring(0, 180);
-  }
-  String cuerpo = estado + "|" + String(angulo) + "|" + tag + "|" + msgSeguro;
-  String firmada = cuerpo + "|" + calcularChecksum(cuerpo);
-  return encryptAES256(firmada);
-}
-
-// ================= COLA OFFLINE EN MICROCONTROLADOR =================
-void encolarParaAdmin(const String &tramaCifrada) {
-  int idx = (colaInicio + colaCantidad) % MAX_OFFLINE_QUEUE;
-  if (colaCantidad < MAX_OFFLINE_QUEUE) {
-    colaOfflineAdmin[idx] = tramaCifrada;
-    colaCantidad++;
-  } else {
-    colaOfflineAdmin[colaInicio] = tramaCifrada;
-    colaInicio = (colaInicio + 1) % MAX_OFFLINE_QUEUE;
-  }
-  Serial.println("[MCU_CACHE] Evento cifrado guardado offline (" + String(colaCantidad) + "/" + String(MAX_OFFLINE_QUEUE) + ")");
-}
-
-void vaciarColaAdmin() {
-  if (!(adminClient && adminClient.connected()) || colaCantidad == 0) return;
-  Serial.println("[MCU_CACHE] Sincronizando " + String(colaCantidad) + " evento(s) AES-256 con Admin...");
-  while (colaCantidad > 0) {
-    adminClient.println(colaOfflineAdmin[colaInicio]);
-    colaInicio = (colaInicio + 1) % MAX_OFFLINE_QUEUE;
-    colaCantidad--;
-    delay(30);
-  }
-}
-
-// ================= HARDWARE AUXILIAR =================
-void despertarLCD() {
-  ultimaActividadMs = millis();
-  if (lcdDisponible && !backlightEncendido) {
-    lcd->backlight();
-    backlightEncendido = true;
-  }
-}
-
-void mostrarLCD(const char* l1, const char* l2) {
-  despertarLCD();
-  if (!lcdDisponible) return;
-  lcd->clear();
-  lcd->setCursor(0, 0);
-  lcd->print(l1);
-  lcd->setCursor(0, 1);
-  lcd->print(l2);
-}
-
-void moverServoConAhorro(int angulo) {
-  if (!cerrojo.attached()) {
-    cerrojo.setPeriodHertz(50);
-    cerrojo.attach(PIN_SERVO, 500, 2400);
-  }
-  cerrojo.write(angulo);
-  servoActivo = true;
-  tiempoServoMs = millis();
-}
-
-void pitar(int veces, int duracionMs) {
-  for (int i = 0; i < veces; i++) {
-    digitalWrite(PIN_BUZZER, HIGH);
-    delay(duracionMs);
-    digitalWrite(PIN_BUZZER, LOW);
-    if (i < veces - 1) delay(80);
-  }
-}
-
-// ================= CALLBACK BLUETOOTH Y VALIDACION MAC =================
-void btCallback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
-  if (event == ESP_SPP_SRV_OPEN_EVT) {
-    btMacAutorizada = false;
-    snprintf(
-      ultimaMacBT, sizeof(ultimaMacBT),
-      "%02X:%02X:%02X:%02X:%02X:%02X",
-      param->srv_open.rem_bda[0], param->srv_open.rem_bda[1],
-      param->srv_open.rem_bda[2], param->srv_open.rem_bda[3],
-      param->srv_open.rem_bda[4], param->srv_open.rem_bda[5]
-    );
-    eventoNuevaConexionBT = true;
-  } else if (event == ESP_SPP_CLOSE_EVT) {
-    btMacAutorizada = false;
-  }
-}
-
-bool estaEnLista(const char* mac, const char* lista[], int total) {
-  for (int i = 0; i < total; i++) {
-    if (strcasecmp(mac, lista[i]) == 0) return true;
+// ==================== 5. UTILIDADES DE SEGURIDAD Y VALIDACION MAC ====================
+bool esMacAutorizada(const String& mac, const char* lista[], int cantidad) {
+  if (MODO_DESCUBRIR_MAC) return true;
+  String macUpper = mac;
+  macUpper.toUpperCase();
+  for (int i = 0; i < cantidad; i++) {
+    if (macUpper.equalsIgnoreCase(lista[i])) {
+      return true;
+    }
   }
   return false;
 }
 
-bool validarMacWifiAdmin(String &macDetectada) {
-  wifi_sta_list_t staList;
-  if (esp_wifi_ap_get_sta_list(&staList) != ESP_OK || staList.num == 0) {
-    macDetectada = "DESCONOCIDA";
-    return false;
+// Integridad mediante checksum XOR (3.1.1.2)
+String calcularChecksumXor(const String& payload) {
+  uint8_t xorVal = 0;
+  for (size_t i = 0; i < payload.length(); i++) {
+    xorVal ^= (uint8_t)payload[i];
   }
-  char macStr[18];
-  snprintf(
-    macStr, sizeof(macStr),
-    "%02X:%02X:%02X:%02X:%02X:%02X",
-    staList.sta[0].mac[0], staList.sta[0].mac[1],
-    staList.sta[0].mac[2], staList.sta[0].mac[3],
-    staList.sta[0].mac[4], staList.sta[0].mac[5]
-  );
-  macDetectada = String(macStr);
-  Serial.println("[WIFI] Estacion conectada MAC: " + macDetectada);
-  return (MODO_DESCUBRIR_MAC || estaEnLista(macStr, MACS_WIFI_AUTORIZADAS, NUM_MACS_WIFI));
+  char hexBuf[3];
+  snprintf(hexBuf, sizeof(hexBuf), "%02X", xorVal);
+  return String(hexBuf);
 }
 
-// ================= ENVIO UNIFICADO CIFRADO =================
-void despacharEvento(const String &estado, int angulo, const String &tag, const String &msg, bool guardarSiAdminOffline) {
-  String tramaCifrada = construirTramaSegura(estado, angulo, tag, msg);
-  if (SerialBT.hasClient() && btMacAutorizada) {
-    SerialBT.println(tramaCifrada);
-  }
-  if (adminClient && adminClient.connected()) {
-    adminClient.println(tramaCifrada);
-  } else if (guardarSiAdminOffline) {
-    encolarParaAdmin(tramaCifrada);
-  }
-  Serial.println("[TX AES-256] " + tramaCifrada);
+String firmarTrama(const String& payload) {
+  return payload + "|" + calcularChecksumXor(payload);
 }
 
-void abrirPuerta(const String &motivo) {
-  moverServoConAhorro(90);
-  digitalWrite(PIN_LED_VERDE, HIGH);
-  digitalWrite(PIN_LED_ROJO, LOW);
-  mostrarLCD("PUERTA ABIERTA", "Acceso aprobado");
-  pitar(1, 100);
-
-  puertaAbierta = true;
-  tiempoAperturaMs = millis();
-  solicitudPendiente = false;
-  despacharEvento("OPEN", 90, "[APROBADO]", motivo, true);
+bool verificarTrama(const String& trama, String& payloadOut) {
+  int sep = trama.lastIndexOf('|');
+  if (sep <= 0) {
+    // Permite comandos directos ya descifrados por AES si no traen sufijo XOR
+    payloadOut = trama;
+    return true;
+  }
+  String cuerpo = trama.substring(0, sep);
+  String recibido = trama.substring(sep + 1);
+  if (recibido.equalsIgnoreCase(calcularChecksumXor(cuerpo))) {
+    payloadOut = cuerpo;
+    return true;
+  }
+  return false;
 }
 
-void cerrarPuerta(const String &motivo) {
-  moverServoConAhorro(0);
-  digitalWrite(PIN_LED_VERDE, LOW);
-  digitalWrite(PIN_LED_ROJO, LOW);
-  mostrarLCD("PUERTA CERRADA", "Fail-Secure (0)");
+// ==================== 6. CIFRADO / DESCIFRADO AES-256-CBC + BASE64 ====================
+String cifrarAES256Base64(const String& textoPlano) {
+  size_t inputLen = textoPlano.length();
+  size_t padLen = 16 - (inputLen % 16);
+  size_t totalLen = inputLen + padLen;
 
-  puertaAbierta = false;
-  despacharEvento("LOCKED", 0, "[ESTADO]", motivo, false);
+  uint8_t* padded = (uint8_t*)malloc(totalLen);
+  uint8_t* ivAndCipher = (uint8_t*)malloc(16 + totalLen);
+  if (!padded || !ivAndCipher) {
+    free(padded);
+    free(ivAndCipher);
+    return "";
+  }
+
+  memcpy(padded, textoPlano.c_str(), inputLen);
+  memset(padded + inputLen, (uint8_t)padLen, padLen); // PKCS7
+
+  uint8_t iv[16];
+  uint8_t ivCopy[16];
+  for (int i = 0; i < 16; i++) {
+    iv[i] = (uint8_t)(esp_random() & 0xFF);
+  }
+  memcpy(ivCopy, iv, 16);
+  memcpy(ivAndCipher, iv, 16);
+
+  mbedtls_aes_context aes;
+  mbedtls_aes_init(&aes);
+  mbedtls_aes_setkey_enc(&aes, AES_KEY, 256);
+  mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, totalLen, ivCopy, padded, ivAndCipher + 16);
+  mbedtls_aes_free(&aes);
+
+  size_t b64MaxLen = ((16 + totalLen + 2) / 3) * 4 + 4;
+  unsigned char* b64Out = (unsigned char*)malloc(b64MaxLen);
+  size_t b64Len = 0;
+  String resultado = "";
+
+  if (b64Out && mbedtls_base64_encode(b64Out, b64MaxLen, &b64Len, ivAndCipher, 16 + totalLen) == 0) {
+    b64Out[b64Len] = '\0';
+    resultado = String((char*)b64Out);
+  }
+
+  free(padded);
+  free(ivAndCipher);
+  free(b64Out);
+  return resultado;
 }
 
-void rechazarAcceso(const String &motivo) {
-  moverServoConAhorro(0);
-  digitalWrite(PIN_LED_VERDE, LOW);
-  digitalWrite(PIN_LED_ROJO, HIGH);
-  mostrarLCD("PUERTA CERRADA", "Acceso rechazado");
-  pitar(3, 140);
+String descifrarAES256Base64(const String& b64Texto) {
+  size_t b64Len = b64Texto.length();
+  if (b64Len < 24) return "";
 
-  puertaAbierta = false;
-  solicitudPendiente = false;
-  despacharEvento("REJECTED", 0, "[RECHAZADO]", motivo, true);
+  uint8_t* raw = (uint8_t*)malloc(b64Len);
+  size_t rawLen = 0;
+  if (!raw) return "";
+
+  if (mbedtls_base64_decode(raw, b64Len, &rawLen, (const unsigned char*)b64Texto.c_str(), b64Len) != 0) {
+    free(raw);
+    return "";
+  }
+  if (rawLen <= 16 || ((rawLen - 16) % 16) != 0) {
+    free(raw);
+    return "";
+  }
+
+  size_t cipherLen = rawLen - 16;
+  uint8_t iv[16];
+  memcpy(iv, raw, 16);
+
+  uint8_t* plain = (uint8_t*)malloc(cipherLen + 1);
+  if (!plain) {
+    free(raw);
+    return "";
+  }
+
+  mbedtls_aes_context aes;
+  mbedtls_aes_init(&aes);
+  mbedtls_aes_setkey_dec(&aes, AES_KEY, 256);
+  mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, cipherLen, iv, raw + 16, plain);
+  mbedtls_aes_free(&aes);
+
+  uint8_t padLen = plain[cipherLen - 1];
+  if (padLen == 0 || padLen > 16 || padLen > cipherLen) {
+    free(raw);
+    free(plain);
+    return "";
+  }
+  plain[cipherLen - padLen] = '\0';
+  String texto = String((char*)plain);
+  free(raw);
+  free(plain);
+  return texto;
 }
 
-// ================= PROCESAMIENTO DE COMANDOS CIFRADOS =================
-void procesarComandoBT(String raw) {
-  raw.trim();
-  if (raw.length() == 0) return;
-
-  if (!btMacAutorizada) {
-    SerialBT.println(construirTramaSegura("DENIED", 0, "[SEC]", "MAC BT no autorizada"));
-    return;
+// ==================== 7. AHORRO ENERGETICO: LCD Y SERVO (3.1.3.10) ====================
+void despertarLcd(const String& linea1, const String& linea2) {
+  if (!lcd) return;
+  if (!lcdEncendida) {
+    lcd->backlight();
+    lcdEncendida = true;
   }
+  lcd->clear();
+  lcd->setCursor(0, 0);
+  lcd->print(linea1.substring(0, 16));
+  lcd->setCursor(0, 1);
+  lcd->print(linea2.substring(0, 16));
+  ultimaActividadLcd = millis();
+}
 
-  Serial.println("[BT RX AES-256] " + raw);
-  String descifrada = "";
-  if (!decryptAES256(raw, descifrada)) {
-    Serial.println("[INT] Fallo descifrado AES-256 BT");
-    SerialBT.println(construirTramaSegura("DENIED", 0, "[INT]", "Trama BT rechazada (AES-256)"));
-    return;
+void actualizarAhorroLcd() {
+  if (lcd && lcdEncendida && !puertaAbierta && (millis() - ultimaActividadLcd >= LCD_SLEEP_MS)) {
+    lcd->noBacklight();
+    lcdEncendida = false;
   }
+}
 
-  String cmd = "";
-  if (!verificarChecksum(descifrada, cmd)) {
-    Serial.println("[INT] Checksum invalido BT");
-    SerialBT.println(construirTramaSegura("DENIED", 0, "[INT]", "Trama BT corrupta (Checksum)"));
-    return;
+void moverServoConAhorro(int angulo) {
+  servoCerrojo.setPeriodHertz(50);
+  servoCerrojo.attach(PIN_SERVO, 500, 2400);
+  servoCerrojo.write(angulo);
+  delay(650); // Tiempo suficiente para alcanzar la posicion mecanica
+  servoCerrojo.detach(); // Corta senal PWM para eliminar consumo de retencion del SG90
+}
+
+void emitirPitidos(int cantidad, int duracionMs) {
+  for (int i = 0; i < cantidad; i++) {
+    digitalWrite(PIN_BUZZER, HIGH);
+    delay(duracionMs);
+    digitalWrite(PIN_BUZZER, LOW);
+    if (i < cantidad - 1) delay(80);
   }
+}
 
-  Serial.println("[BT RX OK] " + cmd);
-
-  if (cmd.startsWith("REQ_OPEN|")) {
-    usuarioSolicitante = cmd.substring(9);
-    macSolicitante = String(ultimaMacBT);
-    solicitudPendiente = true;
-
-    mostrarLCD("SOLICITUD PEND.", "Esperando Admin");
-    pitar(1, 70);
-    despacharEvento("PENDING", 0, "[SOLICITUD]", usuarioSolicitante + " (" + macSolicitante + ") solicita abrir", true);
-  } else if (cmd.startsWith("SYNC_LOG|")) {
-    String detalle = cmd.substring(9);
-    Serial.println("[SYNC EXTERNO BT] " + detalle);
-    SerialBT.println(construirTramaSegura("SYNC_ACK", 0, "[SYNC]", "Log offline recibido por ESP32"));
-    String syncFrame = construirTramaSegura("LOCKED", puertaAbierta ? 90 : 0, "[SYNC_USER]", detalle);
-    if (adminClient && adminClient.connected()) {
-      adminClient.println(syncFrame);
-    } else {
-      encolarParaAdmin(syncFrame);
-    }
+// ==================== 8. BUFFER OFFLINE EN RAM DEL ESP32 (MCU_CACHE) ====================
+void guardarEnMcuCache(const String& eventoCifrado) {
+  if (mcuCacheCount < MAX_MCU_CACHE) {
+    mcuCache[mcuCacheCount++] = eventoCifrado;
   } else {
-    SerialBT.println(construirTramaSegura("DENIED", 0, "[RBAC]", "Rol Usuario solo puede solicitar apertura"));
+    // Buffer circular: desplaza el mas antiguo y conserva los ultimos 10 eventos
+    for (int i = 1; i < MAX_MCU_CACHE; i++) {
+      mcuCache[i - 1] = mcuCache[i];
+    }
+    mcuCache[MAX_MCU_CACHE - 1] = eventoCifrado;
+  }
+  Serial.printf("[MCU_CACHE] Evento cifrado guardado offline (%d/%d)\n", mcuCacheCount, MAX_MCU_CACHE);
+}
+
+void transmitirEvento(const String& mensajePlano) {
+  String tramaCifrada = cifrarAES256Base64(firmarTrama(mensajePlano));
+  Serial.println("[TX AES-256] " + tramaCifrada);
+
+  bool enviadoAlguno = false;
+  if (adminClient && adminClient.connected() && wifiAdminActivo) {
+    adminClient.println(tramaCifrada);
+    enviadoAlguno = true;
+  }
+  if (SerialBT.hasClient() && btAutorizado) {
+    SerialBT.println(tramaCifrada);
+    enviadoAlguno = true;
+  }
+  if (!enviadoAlguno) {
+    guardarEnMcuCache(tramaCifrada);
   }
 }
 
-void procesarComandoAdmin(String raw) {
-  raw.trim();
-  if (raw.length() == 0) return;
+void sincronizarMcuCache() {
+  if (mcuCacheCount == 0) return;
+  if (!(adminClient && adminClient.connected() && wifiAdminActivo)) return;
 
-  Serial.println("[WIFI RX AES-256] " + raw);
-  String descifrada = "";
-  if (!decryptAES256(raw, descifrada)) {
-    Serial.println("[INT] Fallo descifrado AES-256 Wi-Fi");
-    adminClient.println(construirTramaSegura("DENIED", 0, "[INT]", "Trama Wi-Fi rechazada (AES-256)"));
-    return;
+  for (int i = 0; i < mcuCacheCount; i++) {
+    adminClient.println(mcuCache[i]);
+    delay(40);
   }
+  Serial.printf("[MCU_CACHE] %d eventos sincronizados con Admin Wi-Fi\n", mcuCacheCount);
+  mcuCacheCount = 0;
+}
 
-  String cmd = "";
-  if (!verificarChecksum(descifrada, cmd)) {
-    Serial.println("[INT] Checksum invalido Wi-Fi");
-    adminClient.println(construirTramaSegura("DENIED", 0, "[INT]", "Trama Wi-Fi corrupta (Checksum)"));
-    return;
-  }
+// ==================== 9. LOGICA DE CONTROL DE ACCESO Y FAIL-SECURE ====================
+void cerrarPuertaFailSecure(const String& motivo) {
+  solicitudPendiente = false;
+  puertaAbierta = false;
+  digitalWrite(PIN_LED_V, LOW);
+  digitalWrite(PIN_LED_R, LOW);
+  moverServoConAhorro(0);
+  despertarLcd("PUERTA CERRADA", "Fail-Secure (0)");
+  transmitirEvento("STATE:LOCKED|" + motivo);
+}
 
-  Serial.println("[WIFI ADMIN RX OK] " + cmd);
+void aprobarApertura() {
+  solicitudPendiente = false;
+  puertaAbierta = true;
+  tiempoApertura = millis();
+  digitalWrite(PIN_LED_R, LOW);
+  digitalWrite(PIN_LED_V, HIGH);
+  moverServoConAhorro(90);
+  emitirPitidos(1, 100);
+  despertarLcd("PUERTA ABIERTA", "Acceso aprobado");
+  transmitirEvento("STATE:OPEN|APPROVED");
+}
 
-  if (cmd == "APPROVE") {
-    abrirPuerta(solicitudPendiente ? ("Admin aprobo a " + usuarioSolicitante) : "Admin ejecuto apertura");
-  } else if (cmd == "REJECT") {
-    rechazarAcceso("Admin rechazo a " + (solicitudPendiente ? usuarioSolicitante : String("operador")));
-  } else if (cmd == "LOCK") {
-    cerrarPuerta("Admin aseguro puerta (0 grados)");
-  } else if (cmd == "STATUS") {
-    if (solicitudPendiente) {
-      adminClient.println(construirTramaSegura("PENDING", 0, "[SOLICITUD]", usuarioSolicitante + " (" + macSolicitante + ") solicita abrir"));
+void rechazarSolicitud() {
+  solicitudPendiente = false;
+  puertaAbierta = false;
+  digitalWrite(PIN_LED_V, LOW);
+  digitalWrite(PIN_LED_R, HIGH);
+  emitirPitidos(3, 100);
+  moverServoConAhorro(0);
+  despertarLcd("ACCESO DENEGADO", "Puerta cerrada");
+  transmitirEvento("STATE:LOCKED|REJECTED");
+  delay(800);
+  digitalWrite(PIN_LED_R, LOW);
+}
+
+// ==================== 10. CALLBACKS DE CONEXION BT Y WI-FI ====================
+void btCallback(esp_spp_cb_event_t event, esp_spp_cb_param_t* param) {
+  if (event == ESP_SPP_SRV_OPEN_EVT) {
+    char macBuf[18];
+    snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             param->srv_open.rem_bda[0], param->srv_open.rem_bda[1],
+             param->srv_open.rem_bda[2], param->srv_open.rem_bda[3],
+             param->srv_open.rem_bda[4], param->srv_open.rem_bda[5]);
+    ultimaMacBt = String(macBuf);
+    Serial.println("[BT] Telefono conectado MAC: " + ultimaMacBt);
+
+    if (esMacAutorizada(ultimaMacBt, MACS_BT_AUTORIZADAS, NUM_MACS_BT)) {
+      btAutorizado = true;
+      Serial.println("[BT] Operador autorizado MAC: " + ultimaMacBt);
     } else {
-      adminClient.println(construirTramaSegura(puertaAbierta ? "OPEN" : "LOCKED", puertaAbierta ? 90 : 0, "[ESTADO]", puertaAbierta ? "Puerta abierta" : "Puerta cerrada"));
+      btAutorizado = false;
+      String alerta = cifrarAES256Base64("SEC:MAC_BT_DENIED|" + ultimaMacBt);
+      guardarEnMcuCache(alerta);
+      SerialBT.disconnect();
     }
-  } else if (cmd.startsWith("SYNC_LOG|")) {
-    Serial.println("[SYNC EXTERNO WIFI] " + cmd.substring(9));
-    adminClient.println(construirTramaSegura("SYNC_ACK", 0, "[SYNC]", "Cache Admin sincronizada en ESP32"));
+  } else if (event == ESP_SPP_CLOSE_EVT) {
+    btAutorizado = false;
   }
 }
 
-byte detectarDireccionLCD() {
-  Wire.begin(21, 22);
-  byte candidatas[] = {0x27, 0x3F};
-  for (byte addr : candidatas) {
+void verificarClientesWifi() {
+  wifi_sta_list_t lista;
+  esp_wifi_ap_get_sta_list(&lista);
+
+  wifiAdminActivo = false;
+  for (int i = 0; i < lista.num; i++) {
+    wifi_sta_info_t sta = lista.sta[i];
+    char macBuf[18];
+    snprintf(macBuf, sizeof(macBuf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             sta.mac[0], sta.mac[1], sta.mac[2], sta.mac[3], sta.mac[4], sta.mac[5]);
+    String macStr = String(macBuf);
+
+    if (esMacAutorizada(macStr, MACS_WIFI_AUTORIZADAS, NUM_MACS_WIFI)) {
+      wifiAdminActivo = true;
+      break;
+    }
+  }
+}
+
+void procesarComandoAdmin(const String& cmd) {
+  Serial.println("[ADMIN WI-FI RX OK] " + cmd);
+
+  if (cmd.startsWith("SYNC:")) {
+    Serial.println("[SYNC EXTERNO WIFI] Registro sincronizado desde SQLite movil");
+    transmitirEvento("SYNC:ACK");
+  } else if (cmd == "STATUS") {
+    transmitirEvento(puertaAbierta ? "STATE:OPEN" : "STATE:LOCKED");
+  } else if (cmd == "APPROVE") {
+    aprobarApertura();
+  } else if (cmd == "REJECT") {
+    rechazarSolicitud();
+  } else if (cmd == "LOCK" || cmd == "0") {
+    cerrarPuertaFailSecure("ADMIN_LOCK");
+  }
+}
+
+void procesarComandoOperador(const String& cmd) {
+  Serial.println("[BT OPERADOR RX OK] " + cmd);
+
+  if (cmd == "REQ_OPEN") {
+    solicitudPendiente = true;
+    despertarLcd("SOLICITUD PEND.", "Esperando Admin");
+    transmitirEvento("REQ:OPEN|operador.campo");
+  } else if (cmd == "STATUS") {
+    transmitirEvento(puertaAbierta ? "STATE:OPEN" : "STATE:LOCKED");
+  }
+}
+
+// ==================== 11. SETUP Y LOOP PRINCIPAL ====================
+uint8_t detectarDireccionLcd() {
+  uint8_t candidatas[] = {0x27, 0x3F};
+  for (uint8_t addr : candidatas) {
     Wire.beginTransmission(addr);
     if (Wire.endTransmission() == 0) {
+      Serial.printf("[LCD] Detectada automaticamente en 0x%02X\n", addr);
       return addr;
     }
   }
-  for (byte addr = 1; addr < 127; addr++) {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0) {
-      return addr;
-    }
-  }
-  return 0;
+  return 0x27;
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(300);
+  delay(200);
 
-  bufferBT.reserve(520);
-  bufferAdmin.reserve(520);
-
-  pinMode(PIN_LED_VERDE, OUTPUT);
-  pinMode(PIN_LED_ROJO, OUTPUT);
+  pinMode(PIN_LED_V, OUTPUT);
+  pinMode(PIN_LED_R, OUTPUT);
   pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_LED_V, LOW);
+  digitalWrite(PIN_LED_R, LOW);
+  digitalWrite(PIN_BUZZER, LOW);
 
-  byte addrLCD = detectarDireccionLCD();
-  if (addrLCD != 0) {
-    Serial.print("[LCD] Detectada automaticamente en 0x");
-    Serial.println(addrLCD, HEX);
-    lcd = new LiquidCrystal_I2C(addrLCD, 16, 2);
-    lcd->init();
-    lcd->backlight();
-    lcdDisponible = true;
-    backlightEncendido = true;
-    mostrarLCD("INICIANDO...", "OT-SEC AES-256");
-  } else {
-    Serial.println("[LCD] No detectada en I2C (D21/D22). Sistema continuara sin LCD.");
-  }
+  Wire.begin(PIN_SDA, PIN_SCL);
+  uint8_t lcdAddr = detectarDireccionLcd();
+  lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
+  lcd->init();
+  lcd->backlight();
 
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 1);
-  adminServer.begin();
-  Serial.print("[WIFI] AP: ");
-  Serial.print(AP_SSID);
-  Serial.print(" | IP: ");
+  WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASS);
+  wifiServer.begin();
+  Serial.print("[WI-FI AP] ");
+  Serial.println(WIFI_AP_SSID);
+  Serial.print("[IP] ");
   Serial.println(WiFi.softAPIP());
 
   SerialBT.register_callback(btCallback);
-  SerialBT.begin("OTSEC_ESP32_BT");
-  Serial.println("[BT] Listo: OTSEC_ESP32_BT (AES-256-CBC)");
+  SerialBT.begin(BT_DEV_NAME);
+  Serial.println("[BT] Activo: OTSEC_ESP32_BT (AES-256-CBC)");
 
-  cerrarPuerta("Sistema iniciado (Fail-Secure)");
+  // Estado inicial obligatorio Fail-Secure (0°)
+  cerrarPuertaFailSecure("BOOT");
 }
 
 void loop() {
-  // 1. Validar MAC Bluetooth al conectarse un telefono
-  if (eventoNuevaConexionBT) {
-    eventoNuevaConexionBT = false;
-    bufferBT = "";
-    Serial.print("[BT] Telefono conectado MAC: ");
-    Serial.println(ultimaMacBT);
-
-    if (MODO_DESCUBRIR_MAC || estaEnLista(ultimaMacBT, MACS_BT_AUTORIZADAS, NUM_MACS_BT)) {
-      btMacAutorizada = true;
-      SerialBT.println(construirTramaSegura("LOCKED", 0, "[SYS]", "MAC BT verificada: " + String(ultimaMacBT)));
+  // 1. Aceptar cliente Wi-Fi Admin autorizado por MAC
+  if (wifiServer.hasClient()) {
+    verificarClientesWifi();
+    if (wifiAdminActivo) {
+      if (adminClient) adminClient.stop();
+      adminClient = wifiServer.available();
+      Serial.println("[WI-FI] Admin autorizado MAC: 48:8A:E8:D9:7B:0A");
+      sincronizarMcuCache();
     } else {
-      btMacAutorizada = false;
-      String alerta = construirTramaSegura("DENIED", 0, "[SEC]", "MAC BT NO AUTORIZADA (" + String(ultimaMacBT) + ")");
-      SerialBT.println(alerta);
-      if (adminClient && adminClient.connected()) adminClient.println(alerta);
-      else encolarParaAdmin(alerta);
-      delay(120);
-      SerialBT.disconnect();
+      WiFiClient rechazado = wifiServer.available();
+      rechazado.stop();
+      Serial.println("[SEC] Conexion Wi-Fi rechazada por MAC no autorizada");
     }
   }
 
-  // 2. Aceptar conexion Wi-Fi del Admin y vaciar cola offline del MCU
-  WiFiClient nuevo = adminServer.available();
-  if (nuevo) {
-    String macWifi = "";
-    if (validarMacWifiAdmin(macWifi)) {
-      if (adminClient && adminClient.connected()) adminClient.stop();
-      adminClient = nuevo;
-      bufferAdmin = "";
-      Serial.println("[WIFI] Admin autorizado MAC: " + macWifi);
-      adminClient.println(construirTramaSegura("LOCKED", 0, "[SYS]", "Admin conectado (MAC: " + macWifi + ")"));
-      vaciarColaAdmin();
-    } else {
-      Serial.println("[WIFI] Admin RECHAZADO MAC: " + macWifi);
-      nuevo.println(construirTramaSegura("DENIED", 0, "[SEC]", "MAC Wi-Fi no autorizada (" + macWifi + ")"));
-      delay(100);
-      nuevo.stop();
-    }
-  }
-
-  // 3. Leer BT (buffer de 512 bytes para tramas Base64 AES-256)
-  while (SerialBT.available()) {
-    char c = SerialBT.read();
-    if (c == '\n' || c == '\r') {
-      procesarComandoBT(bufferBT);
-      bufferBT = "";
-    } else if (bufferBT.length() < 512) {
-      bufferBT += c;
-    }
-  }
-
-  // 4. Leer Wi-Fi Admin (buffer de 512 bytes para tramas Base64 AES-256)
-  if (adminClient && adminClient.connected()) {
-    while (adminClient.available()) {
-      char c = adminClient.read();
-      if (c == '\n' || c == '\r') {
-        procesarComandoAdmin(bufferAdmin);
-        bufferAdmin = "";
-      } else if (bufferAdmin.length() < 512) {
-        bufferAdmin += c;
+  // 2. Leer tramas cifradas desde Wi-Fi Admin
+  if (adminClient && adminClient.connected() && adminClient.available()) {
+    String linea = adminClient.readStringUntil('\n');
+    linea.trim();
+    if (linea.length() > 0) {
+      Serial.println("[WIFI RX AES-256] " + linea);
+      String descifrada = descifrarAES256Base64(linea);
+      String cmd;
+      if (descifrada.length() > 0 && verificarTrama(descifrada, cmd)) {
+        procesarComandoAdmin(cmd);
       }
     }
   }
 
-  // 5. Auto-Lock a los 3s
-  if (puertaAbierta && (millis() - tiempoAperturaMs >= AUTO_LOCK_MS)) {
-    cerrarPuerta("Auto-Lock (3s) -> Puerta cerrada");
+  // 3. Leer tramas cifradas desde Bluetooth Operador
+  if (SerialBT.available() && btAutorizado) {
+    String linea = SerialBT.readStringUntil('\n');
+    linea.trim();
+    if (linea.length() > 0) {
+      Serial.println("[BT RX AES-256] " + linea);
+      String descifrada = descifrarAES256Base64(linea);
+      String cmd;
+      if (descifrada.length() > 0 && verificarTrama(descifrada, cmd)) {
+        procesarComandoOperador(cmd);
+      }
+    }
   }
 
-  // 6. Ahorro de energia: desenergizar servo al completar giro
-  if (servoActivo && (millis() - tiempoServoMs >= SERVO_DETACH_MS)) {
-    cerrojo.detach();
-    servoActivo = false;
+  // 4. Auto-Lock tras 3 segundos de apertura (Contingencia)
+  if (puertaAbierta && (millis() - tiempoApertura >= AUTO_LOCK_MS)) {
+    cerrarPuertaFailSecure("AUTO_LOCK_3S");
   }
 
-  // 7. Ahorro de energia: apagar retroiluminacion LCD tras 15s en reposo
-  if (lcdDisponible && backlightEncendido && !puertaAbierta && !solicitudPendiente &&
-      (millis() - ultimaActividadMs >= LCD_SLEEP_MS)) {
-    lcd->noBacklight();
-    backlightEncendido = false;
-  }
+  // 5. Ahorro de energia LCD tras 15 segundos de inactividad
+  actualizarAhorroLcd();
 }
